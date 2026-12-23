@@ -27,6 +27,7 @@ const { LocalController } = require('../lib/local.js')
 const { Roster } = require('../lib/roster.js')
 const { Strangers } = require('../lib/strangers.js')
 const { Throttle } = require('../lib/throttle.js')
+const { guard } = require('../lib/peer-mux.js')
 
 // Real peers on a local DHT — no mocks, and no waiting on the public network.
 async function fleet(t, { privateRoom = false, attested = true, runTimeout, faults = false } = {}) {
@@ -1204,6 +1205,47 @@ test('nor from a relay a peer names', async function (t) {
   f.admin.command(f.key, 'bump', {})
   t.ok(await until(() => f.admin.subsystems.get(f.key).state.n === 1), 'the room goes on')
   socket.destroy()
+})
+
+test('garbage costs a console no more than the connection', async function (t) {
+  const { bootstrap } = await createTestnet(3, { teardown: t.teardown })
+  const swarm = new Hyperswarm({ bootstrap })
+  t.teardown(() => swarm.destroy())
+  let met = 0
+  swarm.on('connection', (socket) => {
+    socket.on('error', () => {})
+    met++
+    socket.write(b4a.alloc(9, 255))
+  })
+  await swarm.join(swarm.keyPair.publicKey, { server: true, client: false }).flushed()
+
+  const dir = path.join(os.tmpdir(), 'console-' + Date.now())
+  fs.mkdirSync(dir, { recursive: true })
+  const client = new Client({ dir, mcpKey: swarm.keyPair.publicKey, bootstrap })
+  t.teardown(async () => {
+    await client.close()
+    fs.rmSync(dir, { recursive: true })
+  })
+  await client.start()
+  t.ok(await until(() => client.logLines.some((l) => l.includes('reading from'))), 'it says so')
+  t.ok(await until(() => met > 1), 'and tries again')
+})
+
+test('what fails while connecting is the stream’s own error', async function (t) {
+  const failing = () => {
+    throw new TypeError('no')
+  }
+  const stream = new EventEmitter()
+  Object.assign(stream, { connect: failing, changeRemote: failing })
+  stream.destroy = (err) => stream.emit('error', err)
+  const dht = { connect: null, createRawStream: () => stream }
+  guard({ dht, server: { createHandshake: null } }, t.fail)
+
+  const errors = []
+  stream.on('error', (err) => errors.push(err.message))
+  dht.createRawStream().connect()
+  t.alike(errors, ['no'])
+  await t.exception.all(stream.changeRemote(), /no/)
 })
 
 test('a prop nobody adopted is forgotten when it goes', async function (t) {
