@@ -20,14 +20,15 @@ that channel and works as it always did.
 2. The MCP answers `operator-hello` with a role: `admin`, `user` or `pending`.
 3. To an `admin` or `user` it sends every subsystem and its last state, then each change.
 
-Someone `pending` gets the hello and nothing else. `operator-hello` comes again whenever an admin changes
+Someone `pending` gets the hello and nothing else, except a `result` saying `"not authorised"` for a
+command they try. `operator-hello` comes again whenever an admin changes
 the role: let in, the whole room follows; put out, forget what you had.
 
 One identity may have any number of connections. Each gets everything.
 
 ## What happened
 
-All of these go over `mcp/messages`. Ignore a `type` you don't know, and fields you don't know.
+All of these go over `mcp/messages`. Ignore a `type`, a `kind` or a field you don't know.
 
 **`follow`**, operator to MCP, after every hello that says `admin` or `user`:
 
@@ -70,11 +71,11 @@ take it as your next `since`: the ones before it are still on their way.
 | `ts`      | when the MCP heard of it, in seconds, by the MCP's clock                                               |
 | `key`     | the subsystem, hex                                                                                     |
 | `kind`    | `event`, something a subsystem reported, or `run`, a command that ended                                |
-| `name`    | the event's or the command's                                                                           |
+| `name`    | the event's or the command's, cut to 200 characters |
 | `payload` | an event's own. For a run `{ "ok": true }`, `false` if it failed, `null` if no answer came: it may have run |
 | `cut`     | `true` if the payload was over 4096 characters of JSON, and so left out                                |
 | `by`      | for a run, who: their identity in hex and their name in the roster, either of them `null`. No `key` means it was run at the MCP itself. For an event, `null` |
-| `during`  | for an event, the one command that was running on that subsystem as it came, or `null` if none was, or more than one |
+| `during`  | for an event, the one command that was running on that subsystem as it came, or `null` if none was, or more than one. For a run, `null` |
 
 `during` is only what was going on, not a cause: a player may solve something while a slow command runs.
 
@@ -82,15 +83,19 @@ A run is told once it has ended, so what it did comes first. One that hasn't ans
 or whose subsystem went away, is told with `null`, and not again if an answer comes after all. A command
 the MCP itself refused never ran, so it is only answered with a `result`.
 
+If the MCP itself stopped meanwhile, it says so, with `null`, when it starts again.
+
 Only adopted subsystems are heard here. What a command was given and what it answered are for the one who
 ran it, in `result`, and are not kept.
 
-With `mcp/messages` open, the MCP no longer sends `event` on `mcp/fleet`: it would come twice.
+With `mcp/messages` open, the MCP no longer sends an adopted subsystem's `event` on `mcp/fleet`: it would
+come twice. One from a subsystem nobody has adopted yet still comes there, and isn't kept.
 
 ## Running a command twice, or late
 
 There is nothing here to prevent either, as neither can happen on a live connection: a command is sent
 once, is never stored, and is gone if the connection is. A client that lost the connection meanwhile
-finds out what came of it from the `run` it missed, and should not send it again by itself. Anything that
+finds the `run` when it follows again, by its `name` and `by`. That can't be told from the same command
+run by the same person on another device, so ask before sending it again. Anything that
 carries commands by a way that stores them, such as a relay or a push service, has to do both: sign them,
 refuse old ones, and never pass one on twice.

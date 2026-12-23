@@ -172,10 +172,12 @@ noon is there to see at one.
 12:04:10  alice ran reset on 9be0b0f99858
 ```
 
-It keeps the last 200 for each subsystem, for a week, in `happened.jsonl` next to the roster. Names come
-from the roster. An operator approved from a console has none there, and shows as the start of their
-identity until you add one to their line in `roster.txt`. A command run on the console that hosts the
-fleet is put down to that console. What a command was given, and what it answered, are not kept.
+It keeps the last 200 events and the last 200 commands of each subsystem, for a week, in
+`happened.jsonl` next to the roster, and a console shows them each time it starts. Names come from the
+roster. An operator approved from a console has none there, and shows as the start of their identity until
+you add one to their line in `roster.txt`; it counts from their next connection. A command run on the console that hosts the
+fleet is put down to that console. What a command was given and what it answered are not part
+of this, though answers are in the daemon's own `mcp.log`.
 
 ## Keep these
 

@@ -5,6 +5,7 @@ const path = require('bare-path')
 const os = require('bare-os')
 const b4a = require('b4a')
 const Hyperswarm = require('hyperswarm')
+const Protomux = require('protomux')
 const {
   UIHost,
   IPC,
@@ -575,7 +576,7 @@ test('everyone hears who ran what, and what it did', async function (t) {
         by: null,
         during: { name: 'bump', by }
       },
-      { key, kind: 'run', name: 'bump', payload: { ok: true }, by }
+      { key, kind: 'run', name: 'bump', payload: { ok: true }, by, during: null }
     ]
   )
   t.ok(
@@ -719,4 +720,97 @@ test('a client from before mcp/messages still gets events the old way', async fu
   admin.command(key, 'bump', {})
   await until(() => heard.length)
   t.alike(heard, ['bumped'])
+})
+
+// A peer that keeps to no protocol but its own.
+async function stranger(t, { mcp, bootstrap }, onsocket) {
+  const swarm = new Hyperswarm({ bootstrap })
+  t.teardown(() => swarm.destroy())
+  const opened = new Promise((resolve) =>
+    swarm.on('connection', (socket) => {
+      socket.on('error', () => {})
+      onsocket(Protomux.from(socket))
+      resolve()
+    })
+  )
+  swarm.join(b4a.from(mcp.pubkey, 'hex'), { server: false, client: true })
+  await opened
+  await new Promise((resolve) => setTimeout(resolve, 300))
+}
+
+test('a stranger that opens a channel twice does not take the mcp down', async function (t) {
+  const f = await fleet(t)
+  for (const protocol of ['mcp/fleet', 'subsystem/auth']) {
+    await stranger(t, f, (mux) => {
+      mux.createChannel({ protocol, unique: false }).open()
+      mux.createChannel({ protocol, unique: false }).open()
+    })
+    await stranger(t, f, (mux) => {
+      const first = mux.createChannel({ protocol })
+      first.open()
+      mux.createChannel({ protocol: 'mcp/messages' }).open()
+      first.close()
+      mux.createChannel({ protocol }).open()
+    })
+  }
+  const op = await f.addOperator()
+  t.ok(await until(() => op.admin), 'it still serves')
+})
+
+test('an odd follow starts over, and one far too long is not read', async function (t) {
+  const { mcp, admin, key } = await room(t, {})
+  admin.command(key, 'bump', {})
+  await until(() => admin.seen.seq === 2)
+  const { epoch } = admin.seen
+  const heard = []
+  admin._onMessage = (m) => heard.push(m.type)
+
+  admin.messages.send({ type: 'follow', epoch, since: { toString: 1, valueOf: 1 } })
+  await until(() => heard.length === 3)
+  t.alike(heard, ['followed', 'happened', 'happened'])
+
+  admin.messages.send({ type: 'follow', epoch: 'x'.repeat(5000), since: 0 })
+  admin.messages.send({ type: 'follow', epoch, since: 2 })
+  await until(() => heard.length === 4)
+  t.alike(heard.slice(3), ['followed'], 'only the second was answered')
+})
+
+test('put out before the answer comes, it does not come', async function (t) {
+  const slow = async (ipc) => {
+    ipc.describe({ id: 'slow', version: '1.0.0', commands: [{ name: 'code' }] })
+    ipc.onCommand(() => new Promise((resolve) => setTimeout(resolve, 600, 'secret')))
+  }
+  const { mcp, admin, key, addOperator } = await room(t, { app: slow })
+  const user = await addOperator()
+  await until(() => user.role === 'pending')
+  const userKey = b4a.toString(user.identityKey, 'hex')
+  admin.setRole(userKey, 'user')
+  await until(() => user.role === 'user')
+  user.command(key, 'code', {})
+  await until(() => mcp.logLines.some((l) => l.includes('code #1')))
+  admin.setRole(userKey, 'pending')
+  await until(() => admin.seen.seq === 1)
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  t.absent(user.logLines.some((l) => l.includes('secret')))
+})
+
+test('an event from a prop nobody has adopted is shown, and not kept', async function (t) {
+  const { mcp, addSubsystem, addOperator } = await fleet(t)
+  const { ipc } = await addSubsystem(counter)
+  const op = await addOperator()
+  await until(() => op.admin && op.subsystems.size)
+  ipc.emit('hello', {})
+  t.ok(await until(() => op.logLines.some((l) => l.includes('event "hello"'))))
+  t.is(mcp.history.after(0).length, 0)
+})
+
+test('a name written in the roster survives an approval from a console', async function (t) {
+  const { mcp, admin, addOperator } = await room(t, {})
+  const user = await addOperator()
+  await until(() => user.role === 'pending')
+  const file = path.join(mcp.dir, 'roster.txt')
+  fs.appendFileSync(file, 'user ' + 'e'.repeat(64) + '  bob\n')
+  admin.setRole(b4a.toString(user.identityKey, 'hex'), 'user')
+  await until(() => user.role === 'user')
+  t.is(new Roster(file).get('e'.repeat(64)).name, 'bob')
 })

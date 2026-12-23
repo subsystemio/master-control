@@ -41,11 +41,12 @@ test('numbers lost to a power cut are never handed out again', function (t) {
   t.alike(names(new History(file).open().after(0)), ['one', 'next'])
 })
 
-test('a chatty subsystem pushes out only its own', function (t) {
+test('a chatty subsystem pushes out only its own, and not who ran what', function (t) {
   const h = new History(at(t), { most: 3 }).open()
   h.add({ key: 'quiet', name: 'reset' })
-  for (let i = 0; i < 10; i++) h.add({ key: 'chatty', name: 'n' + i })
-  t.alike(names(h.after(0)), ['reset', 'n7', 'n8', 'n9'])
+  h.add({ key: 'chatty', kind: 'run', name: 'ran' })
+  for (let i = 0; i < 10; i++) h.add({ key: 'chatty', kind: 'event', name: 'n' + i })
+  t.alike(names(h.after(0)), ['reset', 'ran', 'n7', 'n8', 'n9'])
 })
 
 test('a week later it is gone, but the numbers are not', function (t) {
@@ -87,4 +88,33 @@ test('a disk that takes nothing is said once, and what happened is still told', 
   h.add({ key: 'a', name: 'two' })
   t.alike(names(h.after(0)), ['one', 'two'])
   t.is(faults, 1)
+})
+
+test('what was running when we stopped is told by the next start, once', function (t) {
+  const file = at(t)
+  const h = new History(file).open()
+  const a = h.begin({ key: 'a', name: 'answered' })
+  h.begin({ key: 'a', name: 'cut off' })
+  h.add({ key: 'a', name: 'done' }, a)
+  h.drop(h.begin({ key: 'a', name: 'dropped' }))
+  t.alike(names(h.after(0)), ['done'])
+  t.alike(names(new History(file).open().after(0)), ['done', 'cut off'])
+  t.alike(names(new History(file).open().after(0)), ['done', 'cut off'])
+})
+
+test('one failed write loses nothing written after it', function (t) {
+  const file = at(t)
+  const h = new History(file).open()
+  h.add({ key: 'a', name: 'one' })
+  fs.appendFileSync(file, '{"seq":')
+  h._failed = true // as after a disk that filled up halfway through a line
+  h.add({ key: 'a', name: 'two' })
+  t.alike(names(new History(file).open().after(0)), ['one', 'two'])
+})
+
+test('a start that cannot be written down has a numbering of its own', function (t) {
+  const file = at(t)
+  const { epoch } = new History(file).open()
+  fs.mkdirSync(file + '.new') // in the way of the rewrite
+  t.not(new History(file).open().epoch, epoch)
 })
