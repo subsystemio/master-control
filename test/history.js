@@ -123,3 +123,14 @@ test('a start that cannot be written down has a numbering of its own', function 
   fs.mkdirSync(file + '.new') // in the way of the rewrite
   t.not(new History(file).open().epoch, epoch)
 })
+
+test('a clock that is wrong for one start throws nothing away', function (t) {
+  const file = at(t)
+  let now = Date.now()
+  const open = () => new History(file, { now: () => now }).open()
+  open().add({ key: 'a', name: 'one' })
+  now += 400 * 24 * 60 * 60 * 1000
+  t.alike(names(open().after(0)), [], 'too old by that clock')
+  now -= 400 * 24 * 60 * 60 * 1000
+  t.alike(names(open().after(0)), ['one'])
+})

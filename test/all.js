@@ -6,6 +6,8 @@ const os = require('bare-os')
 const b4a = require('b4a')
 const Hyperswarm = require('hyperswarm')
 const Protomux = require('protomux')
+const DHT = require('hyperdht')
+const NoiseWrap = require('hyperdht/lib/noise-wrap')
 const {
   UIHost,
   IPC,
@@ -22,7 +24,7 @@ const { LocalController } = require('../lib/local.js')
 const { Roster } = require('../lib/roster.js')
 
 // Real peers on a local DHT — no mocks, and no waiting on the public network.
-async function fleet(t, { privateRoom = false, attested = true, runTimeout } = {}) {
+async function fleet(t, { privateRoom = false, attested = true, runTimeout, faults = false } = {}) {
   const testnet = await createTestnet(3, { teardown: t.teardown })
   const bootstrap = testnet.bootstrap
   const root = path.join(os.tmpdir(), 'mcp-test-' + Math.floor(Date.now() + Math.random() * 1e6))
@@ -89,6 +91,9 @@ async function fleet(t, { privateRoom = false, attested = true, runTimeout } = {
   t.teardown(async () => {
     for (const m of made) await m.close()
     await mcp.close()
+    // A bug of ours looks like a bad peer to the mcp, so say when there should have been none.
+    const bad = mcp.logLines.find((l) => l.includes('reading from'))
+    if (bad && !faults) throw new Error(bad)
     try {
       fs.rmSync(root, { recursive: true })
     } catch {}
@@ -566,7 +571,7 @@ test('everyone hears who ran what, and what it did', async function (t) {
   await until(() => heard.length === 2)
   const by = { key: userKey, name: 'alice' }
   t.alike(
-    heard.map(({ seq, ts, ...e }) => e),
+    heard.map(({ seq, ts, began, ...e }) => e),
     [
       {
         key,
@@ -583,6 +588,10 @@ test('everyone hears who ran what, and what it did', async function (t) {
     admin.logLines.some((l) => l.includes('alice ran bump on ')),
     'the console says it too'
   )
+
+  t.ok(heard[1].began <= heard[1].ts, 'and when it was sent')
+  const said = admin.logLines.filter((l) => l.includes('event "bumped"'))
+  t.is(said.length, 1, 'an event comes one way, not both')
 
   user.command(key, 'nope', {})
   await until(() => heard.length === 3)
@@ -623,7 +632,7 @@ test('who was away hears what it missed, once, across a restart of the mcp too',
   t.is(all.length, 4, 'someone new hears everything kept')
 
   const lost = []
-  const stale = { epoch: 'another', seq: 1e9 }
+  const stale = { epoch: 'another', seq: 2 }
   await addOperator({ words, seen: stale, onHappened: (e) => lost.push(e) })
   t.ok(await until(() => lost.length === 4), 'and so does one that followed another numbering')
 
@@ -631,6 +640,12 @@ test('who was away hears what it missed, once, across a restart of the mcp too',
   new LocalController(next).command(key, 'bump', {})
   t.ok(await until(() => missed.length === 4), 'then live, from the same place')
   t.is(back.seen.seq, missed[3].seq)
+
+  back.messages.send({ type: 'follow', epoch: back.seen.epoch, since: 0 })
+  back.messages.send({ type: 'follow', epoch: back.seen.epoch, since: back.seen.seq })
+  new LocalController(next).command(key, 'bump', {})
+  await until(() => missed.length >= 6)
+  t.is(missed.length, 6, 'told again, it takes nothing twice')
 })
 
 test('let in later, and again after being put out, misses nothing', async function (t) {
@@ -657,6 +672,20 @@ test('let in later, and again after being put out, misses nothing', async functi
   await bump()
   await until(() => heard.length === 6)
   t.alike(heard, [1, 2, 3, 4, 5, 6], 'all of it, in order, once')
+
+  // Let in again, but slow to ask: anything told before it does would hide what it missed.
+  admin.setRole(userKey, 'pending')
+  await until(() => user.role === 'pending')
+  await bump()
+  const { send } = user.messages
+  user.messages.send = () => {}
+  admin.setRole(userKey, 'user')
+  await until(() => user.role === 'user')
+  await bump()
+  t.is(heard.length, 6, 'nothing until it asks')
+  send({ type: 'follow', epoch: user.seen.epoch, since: user.seen.seq })
+  await until(() => heard.length === 10)
+  t.alike(heard.slice(6), [7, 8, 9, 10])
 })
 
 test('a command cut off, or never answered, is written down as unknown', async function (t) {
@@ -689,17 +718,30 @@ test('a command cut off, or never answered, is written down as unknown', async f
   t.alike(heard[1].payload, { ok: null }, 'cut off')
 })
 
-test('a payload too long to keep is left out, and says so', async function (t) {
+test('a long payload is told whole, but not kept', async function (t) {
   const long = async (ipc) => {
     ipc.describe({ id: 'long', version: '1.0.0', commands: [{ name: 'go' }], events: [] })
     ipc.onCommand(() => ipc.emit('said', 'x'.repeat(5000)))
   }
   const heard = []
-  const { admin, key } = await room(t, { app: long, admin: { onHappened: (e) => heard.push(e) } })
+  const { admin, key, addOperator } = await room(t, {
+    app: long,
+    admin: { onHappened: (e) => heard.push(e) }
+  })
   admin.command(key, 'go', {})
   await until(() => heard.length === 2)
-  t.is(heard[0].payload, null)
-  t.ok(heard[0].cut)
+  t.is(heard[0].payload.length, 5000, 'whole for who is here')
+  t.absent('cut' in heard[0])
+  t.ok(
+    admin.logLines.every((l) => l.length < 2100),
+    'but not in a line of the log'
+  )
+
+  const later = []
+  await addOperator({ words: wordsOf(admin), onHappened: (e) => later.push(e) })
+  await until(() => later.length === 2)
+  t.is(later[0].payload, null)
+  t.ok(later[0].cut)
 })
 
 test('a client from before mcp/messages still gets events the old way', async function (t) {
@@ -736,6 +778,11 @@ async function stranger(t, { mcp, bootstrap }, onsocket) {
   swarm.join(b4a.from(mcp.pubkey, 'hex'), { server: false, client: true })
   await opened
   await new Promise((resolve) => setTimeout(resolve, 300))
+}
+
+function encode(state, buffer) {
+  b4a.copy(buffer, state.buffer, state.start)
+  state.start += buffer.length
 }
 
 test('a stranger that opens a channel twice does not take the mcp down', async function (t) {
@@ -813,4 +860,198 @@ test('a name written in the roster survives an approval from a console', async f
   admin.setRole(b4a.toString(user.identityKey, 'hex'), 'user')
   await until(() => user.role === 'user')
   t.is(new Roster(file).get('e'.repeat(64)).name, 'bob')
+})
+
+test('garbage costs a peer its connection, and nobody else theirs', async function (t) {
+  const f = await room(t, { faults: true })
+  const faults = () => f.mcp.logLines.filter((l) => l.includes('reading from')).length
+  for (const byte of [1, 127, 253, 254, 255]) {
+    await stranger(t, f, (mux) => mux.stream.write(b4a.alloc(9, byte)))
+  }
+  t.ok(await until(() => faults() > 0), 'and is written down')
+  f.admin.command(f.key, 'bump', {})
+  t.ok(await until(() => f.admin.subsystems.get(f.key).state.n === 1), 'the room goes on')
+})
+
+test('garbage inside a message is no different', async function (t) {
+  const f = await room(t, { faults: true })
+  for (const protocol of ['mcp/fleet', 'subsystem/auth']) {
+    await stranger(t, f, (mux) => {
+      const channel = mux.createChannel({ protocol })
+      const raw = { preencode: (s, b) => (s.end += b.length), encode, decode() {} }
+      const types = [0, 1, 2, 3, 4, 5].map(() => channel.addMessage({ encoding: raw }))
+      channel.open()
+      for (const type of types) type.send(b4a.alloc(20, 255))
+    })
+  }
+  f.admin.command(f.key, 'bump', {})
+  t.ok(await until(() => f.admin.subsystems.get(f.key).state.n === 1), 'the room goes on')
+})
+
+test('nor is garbage while connecting', async function (t) {
+  const f = await room(t, { faults: true })
+  const dht = new DHT({ bootstrap: f.bootstrap, host: '127.0.0.1' })
+  t.teardown(() => dht.destroy())
+  const mcpKey = b4a.from(f.mcp.pubkey, 'hex')
+  let tried = 0
+  for (const byte of [1, 127, 253, 255]) {
+    const createHandshake = (keyPair, key) => {
+      const handshake = new NoiseWrap(keyPair, key)
+      handshake.send = () => {
+        tried++
+        return handshake.handshake.send(b4a.alloc(9, byte))
+      }
+      return handshake
+    }
+    const socket = dht.connect(mcpKey, { createHandshake })
+    socket.on('error', () => {})
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    socket.destroy()
+  }
+  t.is(tried, 4)
+  f.admin.command(f.key, 'bump', {})
+  t.ok(await until(() => f.admin.subsystems.get(f.key).state.n === 1), 'the room goes on')
+})
+
+test('nor from a relay a peer names', async function (t) {
+  const f = await room(t, { faults: true })
+  const dht = new DHT({ bootstrap: f.bootstrap, host: '127.0.0.1' })
+  t.teardown(() => dht.destroy())
+  let dialled = 0
+  const relay = dht.createServer((socket) => {
+    socket.on('error', () => {})
+    if (b4a.equals(socket.remotePublicKey, dht.defaultKeyPair.publicKey)) return // our own end
+    dialled++
+    socket.write(b4a.alloc(9, 255))
+  })
+  const keyPair = DHT.keyPair()
+  await relay.listen(keyPair)
+  const socket = dht.connect(b4a.from(f.mcp.pubkey, 'hex'), { relayThrough: keyPair.publicKey })
+  socket.on('error', () => {})
+  t.ok(await until(() => dialled > 0), 'the mcp went to it')
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  f.admin.command(f.key, 'bump', {})
+  t.ok(await until(() => f.admin.subsystems.get(f.key).state.n === 1), 'the room goes on')
+  socket.destroy()
+})
+
+test('a prop nobody adopted is forgotten when it goes', async function (t) {
+  const { mcp, addSubsystem, addOperator } = await fleet(t)
+  const { link } = await addSubsystem(counter)
+  const op = await addOperator()
+  const key = await until(() => [...op.subsystems.keys()][0])
+  await link.close()
+  t.ok(await until(() => !op.subsystems.get(key).online), 'who saw it hears it left')
+  t.is(mcp.subsystems.size, 0)
+})
+
+test('what a prop nobody adopted says of itself has a limit', async function (t) {
+  const { mcp, addSubsystem } = await fleet(t)
+  const { ipc } = await addSubsystem(counter)
+  const rec = await until(() => [...mcp.subsystems.values()].find((r) => r.state))
+  const long = 'x'.repeat(100000)
+  ipc.reportState({ long })
+  ipc.emit('long', long)
+  ipc.describe({ id: long, version: '1.0.0', commands: [] })
+  ipc.emit('after', {})
+  await until(() => mcp.logLines.some((l) => l.includes('event "after"')))
+  t.alike(rec.state, { done: false, n: 0 })
+  t.is(rec.appId, 'counter')
+  t.absent(mcp.logLines.some((l) => l.includes('event "long"')))
+})
+
+test('a role edited in the roster reaches machines already here with the next one', async function (t) {
+  const { mcp, admin, addOperator } = await room(t, {})
+  const one = await addOperator()
+  await until(() => one.role === 'pending')
+  const roster = new Roster(path.join(mcp.dir, 'roster.txt'))
+  roster.adopt(b4a.toString(one.identityKey, 'hex'), 'user', 'alice')
+  const two = await addOperator({ words: wordsOf(one) })
+  t.ok(await until(() => two.role === 'user' && one.role === 'user'))
+  t.ok(admin.admin)
+})
+
+test('a console on the box itself starts with what was kept', async function (t) {
+  const { mcp, mcpDir, bootstrap, key } = await room(t, {})
+  new LocalController(mcp).command(key, 'bump', {})
+  await until(() => mcp.history.after(0).length === 2)
+  await mcp.close()
+  const next = new MCP({ dir: mcpDir, bootstrap, lockPort: 0, onLog: () => {} })
+  await next.start()
+  t.teardown(() => next.close())
+  t.ok(new LocalController(next).logLines.some((l) => l.includes(' ran bump on ')))
+})
+
+test('a console keeps its room with an mcp from before mcp/messages', async function (t) {
+  const testnet = await createTestnet(3, { teardown: t.teardown })
+  const { bootstrap } = testnet
+  const root = path.join(os.tmpdir(), 'mcp-old-' + Date.now())
+  const keyPair = loadOrCreateKeyPair(path.join(root, 'mcp'))
+  const swarm = new Hyperswarm({ keyPair, bootstrap })
+  const prop = b4a.alloc(32, 7)
+  let ch = null
+  swarm.on('connection', (socket) => {
+    socket.on('error', () => {})
+    Protomux.from(socket).pair({ protocol: 'mcp/fleet' }, () => {
+      ch = channels.createFleetChannels(socket, {
+        onAttestation() {
+          ch.sendOperatorHello({ role: 'user' })
+          const about = { appId: 'lamp', appVersion: '1', caps: '{}' }
+          ch.sendSubsystem({ key: prop, adopted: true, online: true, ...about })
+        }
+      })
+    })
+  })
+  await swarm.join(keyPair.publicKey, { server: true, client: false }).flushed()
+
+  const op = new Client({ dir: path.join(root, 'op'), mcpKey: keyPair.publicKey, bootstrap })
+  await op.start()
+  t.teardown(async () => {
+    await op.close()
+    await swarm.destroy()
+    fs.rmSync(root, { recursive: true })
+  })
+  await until(() => op.subsystems.size === 1)
+  ch.sendOperatorHello({ role: 'pending' })
+  ch.sendOperatorHello({ role: 'user' })
+  ch.sendEvent({ key: prop, name: 'lit', payload: '{}', ts: 1 })
+  t.ok(await until(() => op.logLines.some((l) => l.includes('event "lit"'))), 'events come')
+  t.is(op.role, 'user')
+  t.is(op.subsystems.size, 1, 'it would not be sent again')
+})
+
+test('a command cut off by a restart is shown at the time it was run', async function (t) {
+  const root = path.join(os.tmpdir(), 'mcp-began-' + Date.now())
+  fs.mkdirSync(root, { recursive: true })
+  const at = new Date(Date.now() - 5000 * 1000)
+  const entry = {
+    key: 'f'.repeat(64),
+    kind: 'run',
+    name: 'reset',
+    payload: { ok: null },
+    by: { key: null, name: null },
+    during: null,
+    began: Math.floor(at.getTime() / 1000)
+  }
+  const lines = [
+    { epoch: 'e', last: 0 },
+    { begun: 1, entry }
+  ]
+  const file = path.join(root, 'happened.jsonl')
+  fs.writeFileSync(file, lines.map((l) => JSON.stringify(l) + '\n').join(''))
+
+  const { bootstrap } = await createTestnet(3, { teardown: t.teardown })
+  const mcp = new MCP({ dir: root, bootstrap, lockPort: 0, onLog: () => {} })
+  await mcp.start()
+  const op = new Client({ dir: path.join(root, 'op'), mcpKey: mcp.pubkey, bootstrap })
+  await op.start()
+  t.teardown(async () => {
+    await op.close()
+    await mcp.close()
+    fs.rmSync(root, { recursive: true })
+  })
+  const time = at.toTimeString().slice(0, 8)
+  const shown = (l) => l.includes(time) && l.includes(' ran reset ')
+  t.ok(await until(() => op.logLines.some(shown)), 'on a console elsewhere')
+  t.ok(mcp.logLines.some(shown), 'and on the box itself')
 })
