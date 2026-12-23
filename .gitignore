@@ -9,3 +9,4 @@ roster.txt
 *.log
 .DS_Store
 .env
+happened.jsonl

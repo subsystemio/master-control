@@ -16,7 +16,7 @@
     "tui": "bare index.js --tui",
     "format": "prettier --write .",
     "lint": "prettier --check .",
-    "test": "brittle-bare test/all.js",
+    "test": "brittle-bare test/*.js",
     "prepare": "git config core.hooksPath .githooks || true"
   },
   "repository": {
@@ -34,6 +34,8 @@
     "bare-os": "^3.0.1",
     "bare-path": "^3.0.0",
     "bare-tui": "^0.0.3",
+    "compact-encoding": "^3.7.2",
+    "hypercore-crypto": "^3.7.0",
     "hyperswarm": "^4.17.0",
     "keet-identity-key": "^3.2.0",
     "paparam": "^1.10.2",

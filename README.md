@@ -111,7 +111,8 @@ subsystem 9be0b0f9…  front desk
 
 - The **first** operator identity to connect to an empty roster becomes admin, so there is always a
   way in.
-- Anyone else arrives as **pending**: they see the whole fleet live, and can command nothing.
+- Anyone else arrives as **pending**: they are told so, and nothing about the room, until an admin
+  lets them in.
 - An approved identity is a **user** or an **admin**. Both run commands. Only an admin decides who
   is trusted: adopting subsystems, approving operators, setting roles.
 - An admin's console lists every operator under the props. **A** approves a pending one as a user,
@@ -129,6 +130,9 @@ mcp trust <key> --subsystem      # a device key, for a prop
 
 The roster is re-read on every connection, so an edit — by CLI or by hand — takes effect on the next
 one. No restart.
+
+One person may have several machines connected at once, and several people may be. All of them see the
+same room, and a role changes on every machine that person has.
 
 ### A phone
 
@@ -157,6 +161,23 @@ key. A copied proof presented from a different machine buys nothing.
 Subsystems are still trusted by device key: a prop is one box doing one job, and there is nothing for
 an identity to span. A new one shows as `?` and its state is displayed but never trusted until an
 admin presses **A**.
+
+## What happened, and who did it
+
+The daemon keeps what happened lately: every event an adopted subsystem reports, and every command run,
+with who ran it. A console that was closed is told what it missed when it comes back, so a reset at
+noon is there to see at one.
+
+```
+12:04:10  alice ran reset on 9be0b0f99858
+```
+
+It keeps the last 200 events and the last 200 commands of each subsystem, for a week, in
+`happened.jsonl` next to the roster, and a console shows them each time it starts. Names come from the
+roster. An operator approved from a console has none there, and shows as the start of their identity until
+you add one to their line in `roster.txt`; it counts from their next connection. A command run on the console that hosts the
+fleet is put down to that console. What a command was given and what it answered are not part
+of this, though answers are in the daemon's own `mcp.log`.
 
 ## Keep these
 
@@ -215,6 +236,22 @@ op.command(key, 'reset', {}) // the result comes back under the id this returns
 op.operators // admins only: Map of identities, pending ones included
 op.setRole(identityKey, 'user') // approve one — 'admin' to promote, 'pending' to revoke
 ```
+
+To hear what happened, live and while it was away, give it `onHappened`, and the `seen` it had last time:
+
+```js
+const op = new Client({
+  dir: './operator',
+  mcpKey,
+  seen: load(), // leave out the first time, for everything kept
+  onHappened: (e) => {
+    // { seq, ts, key, kind: 'event' | 'run', name, payload, by, during }
+    save(op.seen)
+  }
+})
+```
+
+A client of your own, in any language, needs only [the messages](docs/messages.md).
 
 `MCP` and `LocalController` are exported too, for hosting a fleet in-process.
 
