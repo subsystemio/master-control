@@ -98,7 +98,12 @@ test('what was running when we stopped is told by the next start, once', functio
   h.add({ key: 'a', name: 'done' }, a)
   h.drop(h.begin({ key: 'a', name: 'dropped' }))
   t.alike(names(h.after(0)), ['done'])
-  t.alike(names(new History(file).open().after(0)), ['done', 'cut off'])
+  const lines = fs.readFileSync(file).toString().trim().split('\n')
+  t.is(lines.filter((l) => l.includes('"done"')).length, 1)
+  t.ok(JSON.parse(lines.find((l) => l.includes('"done"'))).ended, 'how it ended and that it did')
+  const next = new History(file).open().after(0)
+  t.alike(names(next), ['done', 'cut off'])
+  t.absent('ended' in next[0], 'which is not for telling')
   t.alike(names(new History(file).open().after(0)), ['done', 'cut off'])
 })
 

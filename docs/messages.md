@@ -96,6 +96,7 @@ come twice. One from a subsystem nobody has adopted yet still comes there, and i
 There is nothing here to prevent either, as neither can happen on a live connection: a command is sent
 once, is never stored, and is gone if the connection is. A client that lost the connection meanwhile
 finds the `run` when it follows again, by its `name` and `by`. That can't be told from the same command
-run by the same person on another device, so ask before sending it again. Anything that
+run by the same person on another device, so ask before sending it again. No `run` may mean that it
+never arrived, that it is still running, or that a power cut took the record of it. Anything that
 carries commands by a way that stores them, such as a relay or a push service, has to do both: sign them,
 refuse old ones, and never pass one on twice.
