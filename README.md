@@ -109,8 +109,8 @@ user      3f10ba22…  bob (evenings)
 subsystem 9be0b0f9…  front desk
 ```
 
-- The **first** operator identity to connect to an empty roster becomes admin, so there is always a
-  way in.
+- The **first** operator identity ever to connect becomes admin, so there is always a way in. Only once:
+  if `roster.txt` is lost later, nobody is let in by themselves. Add yours with `mcp trust`.
 - Anyone else arrives as **pending**: they are told so, and nothing about the room, until an admin
   lets them in.
 - An approved identity is a **user** or an **admin**. Both run commands. Only an admin decides who
@@ -127,6 +127,9 @@ mcp trust <identity> --user      # commands only
 mcp revoke <identity>            # locks out all of them at once
 mcp trust <key> --subsystem      # a device key, for a prop
 ```
+
+Until you let them in, props and people share 48 places. With more than that waiting, they take turns, and
+adopting one frees its place.
 
 The roster is re-read on every connection, so an edit — by CLI or by hand — takes effect on the next
 one. No restart.

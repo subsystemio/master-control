@@ -330,7 +330,7 @@ const roster = command(
     const { Roster } = require('./lib/roster.js')
     const file = path.join(resolveDir(cmd.flags.dir), 'roster.txt')
     const entries = [...new Roster(file).entries.values()]
-    if (!entries.length) return console.log('nobody yet — the first operator to connect is adopted')
+    if (!entries.length) return console.log('nobody — the first operator ever to connect is let in')
     for (const e of entries) console.log(e.kind.padEnd(9) + ' ' + e.key + '  ' + e.name)
   }
 )

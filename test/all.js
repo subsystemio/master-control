@@ -7,6 +7,8 @@ const b4a = require('b4a')
 const Hyperswarm = require('hyperswarm')
 const Protomux = require('protomux')
 const DHT = require('hyperdht')
+const Capability = require('hyperswarm-capability')
+const EventEmitter = require('bare-events')
 const NoiseWrap = require('hyperdht/lib/noise-wrap')
 const {
   UIHost,
@@ -15,13 +17,16 @@ const {
   room: { roomKey },
   identity,
   attest,
-  channels
+  channels,
+  protocol
 } = require('@subsystemio/runtime')
 const { loadOrCreateKeyPair } = identity
 const { MCP } = require('../lib/mcp.js')
 const { Client } = require('../lib/client.js')
 const { LocalController } = require('../lib/local.js')
 const { Roster } = require('../lib/roster.js')
+const { Strangers } = require('../lib/strangers.js')
+const { Throttle } = require('../lib/throttle.js')
 
 // Real peers on a local DHT — no mocks, and no waiting on the public network.
 async function fleet(t, { privateRoom = false, attested = true, runTimeout, faults = false } = {}) {
@@ -802,6 +807,272 @@ test('a stranger that opens a channel twice does not take the mcp down', async f
   }
   const op = await f.addOperator()
   t.ok(await until(() => op.admin), 'it still serves')
+})
+
+test('a stranger may not send much, and is not read when it does', async function (t) {
+  const f = await fleet(t, { faults: true, privateRoom: true })
+  const tooMuch = () => f.mcp.logLines.filter((l) => l.includes('too much at once')).length
+  const send = (protocol, size) => {
+    const encoding = { preencode: (s, b) => (s.end += b.length), encode, decode() {} }
+    return stranger(t, f, (mux) => {
+      const channel = mux.createChannel({ protocol })
+      const type = channel.addMessage({ encoding })
+      channel.open()
+      type.send(b4a.alloc(size))
+    })
+  }
+  await send('mcp/fleet', 5000)
+  t.ok(await until(() => tooMuch() > 0), 'as an operator')
+  const before = tooMuch()
+  await send('subsystem/auth', 5000)
+  t.ok(await until(() => tooMuch() > before), 'as a subsystem')
+})
+
+test('nor when it was the mcp that dialled', async function (t) {
+  const f = await fleet(t, { faults: true })
+  const swarm = new Hyperswarm({ bootstrap: f.bootstrap })
+  t.teardown(() => swarm.destroy())
+  let dialled = false
+  swarm.on('connection', (socket) => {
+    socket.on('error', () => {})
+    dialled = !socket.isInitiator
+    const channel = Protomux.from(socket).createChannel({ protocol: 'mcp/fleet' })
+    const raw = { preencode: (s, b) => (s.end += b.length), encode, decode() {} }
+    const type = channel.addMessage({ encoding: raw })
+    channel.open()
+    type.send(b4a.alloc(5000))
+  })
+  await swarm.join(f.mcp.topic, { server: true, client: false }).flushed()
+  await f.mcp.swarm.flush()
+  await f.mcp._fleet.refresh({ client: true, server: true })
+  t.ok(await until(() => f.mcp.logLines.some((l) => l.includes('too much at once'))))
+  t.ok(dialled)
+})
+
+test('nor is one unfinished held for long', async function (t) {
+  const f = await fleet(t, { faults: true })
+  await stranger(t, f, (mux) => {
+    const raw = mux.stream.rawStream
+    raw.write(b4a.from([255, 255, 255])) // 16 MB to come, it says
+    setTimeout(() => raw.write(b4a.alloc(200000)), 100)
+  })
+  t.ok(await until(() => f.mcp.logLines.some((l) => l.includes('too much at once'))))
+})
+
+test('what a subsystem says before its proof waits, and is not read if none comes', async function (t) {
+  const f = await fleet(t, { privateRoom: true })
+  let sent = 0
+  const early = (mux) => {
+    mux.createChannel({ protocol: 'subsystem/auth' }).open()
+    const events = mux.createChannel({ protocol: 'subsystem/events' })
+    const describe = events.addMessage({ encoding: protocol.describe })
+    events.open()
+    describe.send({ appId: 'early', appVersion: '1', caps: '{}' })
+    sent++
+  }
+  await stranger(t, f, early)
+  await until(() => f.mcp.logLines.some((l) => l.includes('never proved the room secret')))
+  t.ok(sent > 0)
+  t.absent(f.mcp.logLines.some((l) => l.includes('"early"')))
+
+  const key = f.mcp.roomKey
+  await stranger(t, f, (mux) => {
+    const auth = mux.createChannel({ protocol: 'subsystem/auth' })
+    const proof = auth.addMessage({ encoding: protocol.capability })
+    auth.open()
+    const events = mux.createChannel({ protocol: 'subsystem/events' })
+    const describe = events.addMessage({ encoding: protocol.describe })
+    events.open()
+    describe.send({ appId: 'proved', appVersion: '1', caps: '{}' })
+    setTimeout(() => proof.send({ proof: new Capability().generate(mux.stream, key) }), 200)
+  })
+  t.ok(
+    await until(() => f.mcp.logLines.some((l) => l.includes('is "proved"'))),
+    'read once it does'
+  )
+})
+
+test('one that says a lot is heard only so often', async function (t) {
+  const f = await fleet(t, { faults: true })
+  await stranger(t, f, (mux) => {
+    mux.createChannel({ protocol: 'subsystem/auth' }).open()
+    const events = mux.createChannel({ protocol: 'subsystem/events' })
+    events.addMessage({ encoding: protocol.describe })
+    const event = events.addMessage({ encoding: protocol.event })
+    events.open()
+    mux.cork()
+    for (let i = 0; i < 5000; i++) event.send({ name: 'spam', payload: '1', ts: 1 })
+    mux.uncork()
+  })
+  await until(() => f.mcp.logLines.some((l) => l.includes('event "spam"')))
+  const heard = f.mcp.logLines.filter((l) => l.includes('event "spam"')).length
+  t.ok(heard > 0 && heard <= 150, 'heard ' + heard)
+})
+
+test('nor may it have us hold one channel open after another', async function (t) {
+  const f = await fleet(t, { faults: true, privateRoom: true })
+  await stranger(t, f, (mux) => {
+    mux.createChannel({ protocol: 'subsystem/auth' }).open()
+    for (let i = 0; i < 3; i++) {
+      mux.createChannel({ protocol: 'subsystem/events', unique: false }).open()
+    }
+  })
+  t.ok(await until(() => f.mcp.logLines.some((l) => l.includes('subsystem/events twice'))))
+})
+
+test('however much one says, its last state and description are heard', async function (t) {
+  const f = await fleet(t)
+  const app = (ipc) => {
+    ipc.describe({ id: 'busy', version: '1', commands: [] })
+    for (let n = 1; n <= 80; n++) ipc.reportState({ n })
+  }
+  const admin = await f.addOperator()
+  await until(() => admin.admin)
+  let ipc = null
+  await f.addSubsystem((i) => (ipc = i))
+  const rec = await until(() => [...admin.subsystems.values()].find((s) => s.online))
+  app(ipc)
+  t.ok(await until(() => rec.state && rec.state.n === 80), 'the state')
+  for (let n = 1; n <= 80; n++) ipc.reportState({ n: -n })
+  ipc.describe({ id: 'renamed', version: '2', commands: [] })
+  t.ok(await until(() => admin.subsystems.get(rec.key).appId === 'renamed'), 'the description')
+  t.ok(await until(() => admin.subsystems.get(rec.key).state.n === -80))
+})
+
+test('a roster that cannot be read makes no one admin either', async function (t) {
+  const dir = path.join(os.tmpdir(), 'unreadable-' + Date.now())
+  const file = path.join(dir, 'roster.txt')
+  fs.mkdirSync(file, { recursive: true }) // there, and not a file
+  t.teardown(() => fs.rmSync(dir, { recursive: true }))
+  const key = 'a'.repeat(64)
+  const roster = new Roster(file)
+  t.absent(roster.claim(key, ''))
+  t.exception(() => roster.adopt(key, 'operator', ''), /cannot be read/)
+  t.absent(roster.has(key), 'and a change that was not written did not happen')
+  t.ok(new Roster(path.join(dir, 'none.txt')).claim(key, ''), 'one never there does')
+})
+
+test('what goes wrong with something heard late is no more than a fault', async function (t) {
+  const faults = []
+  const onFault = (err) => faults.push(err.message)
+  const throttle = new Throttle({ messages: 1, size: 10, onFault })
+  throttle.take('state', 1, () => {})
+  throttle.take('state', 1, () => {
+    throw new Error('odd')
+  })
+  await until(() => faults.length)
+  t.alike(faults, ['odd'])
+  throttle.destroy()
+})
+
+test('so many characters a second as well, and the last of a kind still comes', async function (t) {
+  const taken = []
+  const throttle = new Throttle({ messages: 50, size: 100, onFault: t.fail })
+  throttle.take(null, 60, () => taken.push('a'))
+  throttle.take(null, 60, () => taken.push('b'))
+  throttle.take('state', 60, () => taken.push('old'))
+  throttle.take('state', 90, () => taken.push('new'))
+  t.alike(taken, ['a'])
+  t.ok(await until(() => taken.length > 1))
+  t.alike(taken, ['a', 'new'])
+  throttle.destroy()
+})
+
+test('nor open channel after channel', async function (t) {
+  const f = await fleet(t, { faults: true })
+  await stranger(t, f, (mux) => {
+    mux.createChannel({ protocol: 'subsystem/auth' }).open()
+    for (let i = 0; i < 40; i++) mux.createChannel({ protocol: 'other' + i }).open()
+  })
+  t.ok(await until(() => f.mcp.logLines.some((l) => l.includes('too many channels'))))
+})
+
+test('nothing is read after what ended a connection', async function (t) {
+  const f = await fleet(t, { privateRoom: true })
+  await stranger(t, f, (mux) => {
+    const auth = mux.createChannel({ protocol: 'subsystem/auth' })
+    const proof = auth.addMessage({ encoding: protocol.capability })
+    auth.open()
+    setTimeout(() => {
+      mux.cork()
+      for (let i = 0; i < 20; i++) proof.send({ proof: b4a.alloc(32) })
+      mux.uncork()
+    }, 100)
+  })
+  const wrong = () => f.mcp.logLines.filter((l) => l.includes('wrong room secret')).length
+  t.ok(await until(() => wrong() > 0))
+  t.ok(wrong() < 5, 'said ' + wrong() + ' times') // once a connection, and it may have come back
+})
+
+test('whoever proves nothing in time is dropped', async function (t) {
+  const dropped = []
+  const strangers = new Strangers({ proveMs: 10, onDrop: (s, why) => dropped.push([s.n, why]) })
+  for (const n of [0, 1]) {
+    const socket = new EventEmitter()
+    Object.assign(socket, { n, destroy: () => socket.emit('close') })
+    strangers.add(socket, { most: () => 4096, proven: () => n === 1 })
+  }
+  await until(() => dropped.length)
+  t.alike(dropped, [[0, 'proved nothing']])
+})
+
+test('a change to the roster that cannot be written takes nobody down with it', async function (t) {
+  const f = await room(t, {})
+  fs.mkdirSync(path.join(f.mcp.dir, 'roster.txt.new')) // in the way of every write
+  f.admin.adopt(f.key, false)
+  t.ok(await until(() => f.mcp.logLines.some((l) => l.includes('roster.txt'))), 'it says so')
+  t.ok(f.admin.connected && f.admin.subsystems.get(f.key).adopted, 'and all is as it was')
+})
+
+test('strangers make room for each other, and never for anyone let in', async function (t) {
+  const dropped = []
+  const strangers = new Strangers({ onDrop: (socket) => dropped.push(socket.n) })
+  const sockets = []
+  for (let n = 0; n < 60; n++) {
+    const socket = new EventEmitter()
+    Object.assign(socket, { n, destroy: () => socket.emit('close') })
+    sockets.push(socket)
+    strangers.add(socket, { most: () => (n < 5 ? Infinity : 4096), proven: () => n < 5 })
+  }
+  t.alike(dropped, [5, 6, 7, 8, 9, 10, 11])
+  for (const socket of sockets) socket.destroy()
+})
+
+test('a lost roster lets nobody in by itself', async function (t) {
+  const f = await fleet(t)
+  const admin = await f.addOperator()
+  await until(() => admin.admin)
+  for (const lose of [(file) => fs.writeFileSync(file, ''), (file) => fs.unlinkSync(file)]) {
+    lose(path.join(f.mcp.dir, 'roster.txt'))
+    const stranger = await f.addOperator()
+    t.ok(await until(() => stranger.role === 'pending'))
+  }
+  t.ok(
+    await until(() => f.mcp.logLines.some((l) => l.includes('mcp trust'))),
+    'and says what to do'
+  )
+})
+
+test('someone waiting to be let in may send more, and anyone let in what they like', async function (t) {
+  const f = await room(t, { faults: true })
+  const long = 'x'.repeat(2 * 1024 * 1024)
+  const tooMuch = () => f.mcp.logLines.some((l) => l.includes('too much at once'))
+
+  f.admin.command(f.key, 'nothing', { long })
+  f.admin.command(f.key, 'bump', {})
+  t.ok(await until(() => f.admin.subsystems.get(f.key).state.n === 1))
+  t.absent(tooMuch(), 'let in')
+
+  const guest = await f.addOperator()
+  await until(() => guest.role === 'pending')
+  // The client won't ask while it waits, so say it for it.
+  const ask = (args) =>
+    guest.channels.sendInvoke({ id: 1, key: b4a.from(f.key, 'hex'), name: 'nothing', args })
+  ask(JSON.stringify('x'.repeat(100000)))
+  t.ok(await until(() => f.mcp.logLines.some((l) => l.includes('refused nothing'))), 'more')
+  t.absent(tooMuch())
+  ask(JSON.stringify(long))
+  t.ok(await until(tooMuch), 'but not that much')
 })
 
 test('an odd follow starts over, and one far too long is not read', async function (t) {
