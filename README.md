@@ -185,6 +185,9 @@ of this, though answers are in the daemon's own `mcp.log`.
 this box from the words, which is cheap. `.room` is the optional room secret, restored from its mirror
 if the file goes missing.
 
+Restoring a backup of this directory? Leave `happened.jsonl` out. An old one numbers what comes next as
+it already did once, and a console that was away could miss some of it.
+
 The one irreplaceable thing is the **mnemonic**, and it is deliberately not here. Nothing in this
 directory can mint an attestation.
 
