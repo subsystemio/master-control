@@ -4,8 +4,16 @@ const fs = require('bare-fs')
 const path = require('bare-path')
 const os = require('bare-os')
 const b4a = require('b4a')
-const { UIHost, IPC, Link, room, identity, attest } = require('@subsystemio/runtime')
-const { roomKey } = room
+const Hyperswarm = require('hyperswarm')
+const {
+  UIHost,
+  IPC,
+  Link,
+  room: { roomKey },
+  identity,
+  attest,
+  channels
+} = require('@subsystemio/runtime')
 const { loadOrCreateKeyPair } = identity
 const { MCP } = require('../lib/mcp.js')
 const { Client } = require('../lib/client.js')
@@ -13,7 +21,7 @@ const { LocalController } = require('../lib/local.js')
 const { Roster } = require('../lib/roster.js')
 
 // Real peers on a local DHT — no mocks, and no waiting on the public network.
-async function fleet(t, { privateRoom = false, attested = true } = {}) {
+async function fleet(t, { privateRoom = false, attested = true, runTimeout } = {}) {
   const testnet = await createTestnet(3, { teardown: t.teardown })
   const bootstrap = testnet.bootstrap
   const root = path.join(os.tmpdir(), 'mcp-test-' + Math.floor(Date.now() + Math.random() * 1e6))
@@ -35,6 +43,7 @@ async function fleet(t, { privateRoom = false, attested = true } = {}) {
     bootstrap,
     privateRoom,
     lockPort: 0,
+    runTimeout,
     onLog: () => {}
   })
   await mcp.start()
@@ -63,14 +72,14 @@ async function fleet(t, { privateRoom = false, attested = true } = {}) {
   }
 
   // `words` joins this machine to an existing operator identity, the way a second laptop would.
-  const addOperator = async ({ words } = {}) => {
+  const addOperator = async ({ words, ...opts } = {}) => {
     const dir = path.join(root, 'op' + made.length)
     fs.mkdirSync(dir, { recursive: true })
     if (words) {
       const kp = loadOrCreateKeyPair(path.join(dir, '.identity'))
       fs.writeFileSync(path.join(dir, '.proof'), await attest.attest(words, kp.publicKey))
     }
-    const c = new Client({ dir, mcpKey: mcp.pubkey, bootstrap, onLog: () => {} })
+    const c = new Client({ dir, mcpKey: mcp.pubkey, bootstrap, onLog: () => {}, ...opts })
     await c.start()
     made.push(c)
     return c
@@ -207,7 +216,7 @@ test('a prop reattaches to a console that restarts', async function (t) {
   t.comment('reattached in ' + ((Date.now() - started) / 1000).toFixed(1) + 's')
 })
 
-test('a second operator watches but cannot command until adopted', async function (t) {
+test('a second operator sees nothing and commands nothing until let in', async function (t) {
   const { addSubsystem, addOperator } = await fleet(t)
   await addSubsystem(counter)
 
@@ -222,11 +231,22 @@ test('a second operator watches but cannot command until adopted', async functio
   t.is(guest.role, 'pending', 'a second, unlisted operator is not an admin')
   t.absent(guest.admin)
 
-  t.ok(await until(() => guest.subsystems.get(key)), 'but it still sees the whole fleet')
+  // Its client refuses locally, so go round it, the way a modified one would.
+  guest.channels.sendInvoke({ id: 1, key: b4a.from(key, 'hex'), name: 'bump', args: '{}' })
+  await until(() => guest.logLines.some((l) => l.includes('not authorised')))
+  t.is(admin.subsystems.get(key).state.n, 0, 'its command is refused')
+  t.is(guest.subsystems.size, 0, 'and it is told nothing about the room')
 
-  guest.command(key, 'bump', {})
-  await new Promise((r) => setTimeout(r, 800))
-  t.absent((guest.subsystems.get(key).state || {}).n, 'its command is refused')
+  const guestKey = b4a.toString(guest.identityKey, 'hex')
+  admin.setRole(guestKey, 'user')
+  t.ok(await until(() => (guest.subsystems.get(key) || {}).state), 'let in, it gets all of it')
+
+  admin.setRole(guestKey, 'pending')
+  await until(() => guest.role === 'pending')
+  t.is(guest.subsystems.size, 0, 'and put out again, it keeps none of it')
+  admin.command(key, 'bump', {})
+  await until(() => admin.subsystems.get(key).state.n === 1)
+  t.is(guest.subsystems.size, 0, 'nor hears what happens next')
 })
 
 test('a private room changes the topic without changing authority', async function (t) {
@@ -484,4 +504,219 @@ test('a roster of only users is not empty: a stranger does not become its admin'
   const stranger = await addOperator()
   await until(() => stranger.role !== 'connecting')
   t.is(stranger.role, 'pending')
+})
+
+// An admin, and one adopted counter.
+async function room(t, opts) {
+  const f = await fleet(t, opts)
+  await f.addSubsystem(opts.app || counter)
+  const admin = await f.addOperator(opts.admin)
+  await until(() => admin.admin)
+  const key = await until(() => [...admin.subsystems.keys()][0])
+  admin.adopt(key, true)
+  await until(() => admin.subsystems.get(key).adopted)
+  return { ...f, admin, key }
+}
+
+const wordsOf = (op) => b4a.toString(fs.readFileSync(path.join(op.dir, 'words.txt')), 'utf8').trim()
+
+test('two machines of one person both stay live, and either may leave', async function (t) {
+  const { mcp, admin: laptop, key, addOperator } = await room(t, {})
+  const phone = await addOperator({ words: wordsOf(laptop) })
+  await until(() => phone.subsystems.get(key))
+
+  phone.command(key, 'bump', {})
+  t.ok(await until(() => laptop.subsystems.get(key).state.n === 1), 'the first still hears')
+  t.ok(await until(() => phone.subsystems.get(key).state.n === 1), 'and so does the second')
+
+  await phone.close()
+  await until(() => mcp.logLines.some((l) => l.includes('detached')))
+  laptop.command(key, 'bump', {})
+  t.ok(await until(() => laptop.subsystems.get(key).state.n === 2), 'one leaving takes no other')
+  t.ok(mcp.operator(b4a.toString(laptop.identityKey, 'hex')).online, 'the person is still here')
+})
+
+test('a role changes on every machine a person has', async function (t) {
+  const { admin, addOperator } = await room(t, {})
+  const one = await addOperator()
+  await until(() => one.role === 'pending')
+  const two = await addOperator({ words: wordsOf(one) })
+  await until(() => two.role === 'pending')
+
+  admin.setRole(b4a.toString(one.identityKey, 'hex'), 'user')
+  t.ok(await until(() => one.role === 'user' && two.role === 'user'), 'let in on both')
+  admin.setRole(b4a.toString(one.identityKey, 'hex'), 'pending')
+  t.ok(await until(() => one.role === 'pending' && two.role === 'pending'), 'and out on both')
+})
+
+test('everyone hears who ran what, and what it did', async function (t) {
+  const heard = []
+  const { mcp, admin, key, addOperator } = await room(t, {
+    admin: { onHappened: (e) => heard.push(e) }
+  })
+  const user = await addOperator()
+  await until(() => user.role === 'pending')
+  const userKey = b4a.toString(user.identityKey, 'hex')
+  mcp.roster.adopt(userKey, 'user', 'alice')
+  admin.setRole(userKey, 'user')
+  await until(() => user.role === 'user')
+
+  user.command(key, 'bump', {})
+  await until(() => heard.length === 2)
+  const by = { key: userKey, name: 'alice' }
+  t.alike(
+    heard.map(({ seq, ts, ...e }) => e),
+    [
+      {
+        key,
+        kind: 'event',
+        name: 'bumped',
+        payload: { n: 1 },
+        by: null,
+        during: { name: 'bump', by }
+      },
+      { key, kind: 'run', name: 'bump', payload: { ok: true }, by }
+    ]
+  )
+  t.ok(
+    admin.logLines.some((l) => l.includes('alice ran bump on ')),
+    'the console says it too'
+  )
+
+  user.command(key, 'nope', {})
+  await until(() => heard.length === 3)
+  t.alike(heard[2].payload, { ok: false }, 'one that failed says so')
+
+  new LocalController(mcp).command(key, 'bump', {})
+  await until(() => heard.length === 5)
+  t.alike(heard[4].by, { key: null, name: null }, 'from the box itself, nobody in particular')
+})
+
+test('who was away hears what it missed, once, across a restart of the mcp too', async function (t) {
+  const { mcp, mcpDir, bootstrap, admin, key, addOperator } = await room(t, {})
+  const words = wordsOf(admin)
+  admin.command(key, 'bump', {})
+  await until(() => admin.seen.seq === 2)
+  const seen = admin.seen
+  await admin.close()
+
+  new LocalController(mcp).command(key, 'bump', {})
+  await until(() => mcp.history.after(seen.seq).length === 2)
+  await mcp.close()
+  const next = new MCP({ dir: mcpDir, bootstrap, lockPort: 0, onLog: () => {} })
+  await next.start()
+  t.teardown(() => next.close())
+
+  const missed = []
+  const back = await addOperator({ words, seen, onHappened: (e) => missed.push(e) })
+  await until(() => missed.length === 2)
+  t.alike(
+    missed.map((e) => e.name),
+    ['bumped', 'bump'],
+    'only what came after'
+  )
+
+  const all = []
+  await addOperator({ words, onHappened: (e) => all.push(e) })
+  await until(() => all.length === 4)
+  t.is(all.length, 4, 'someone new hears everything kept')
+
+  const lost = []
+  const stale = { epoch: 'another', seq: 1e9 }
+  await addOperator({ words, seen: stale, onHappened: (e) => lost.push(e) })
+  t.ok(await until(() => lost.length === 4), 'and so does one that followed another numbering')
+
+  await until(() => next.subsystems.get(key) && next.subsystems.get(key).online)
+  new LocalController(next).command(key, 'bump', {})
+  t.ok(await until(() => missed.length === 4), 'then live, from the same place')
+  t.is(back.seen.seq, missed[3].seq)
+})
+
+test('let in later, and again after being put out, misses nothing', async function (t) {
+  const { admin, key, addOperator } = await room(t, {})
+  const heard = []
+  const user = await addOperator({ onHappened: (e) => heard.push(e.seq) })
+  await until(() => user.role === 'pending')
+  const userKey = b4a.toString(user.identityKey, 'hex')
+  const bump = async () => {
+    const { seq } = admin.seen
+    admin.command(key, 'bump', {})
+    await until(() => admin.seen.seq === seq + 2)
+  }
+
+  await bump()
+  t.is(heard.length, 0, 'nothing while waiting')
+  admin.setRole(userKey, 'user')
+  await until(() => heard.length === 2)
+  admin.setRole(userKey, 'pending')
+  await until(() => user.role === 'pending')
+  await bump()
+  t.is(heard.length, 2, 'nor after being put out')
+  admin.setRole(userKey, 'user')
+  await bump()
+  await until(() => heard.length === 6)
+  t.alike(heard, [1, 2, 3, 4, 5, 6], 'all of it, in order, once')
+})
+
+test('a command cut off, or never answered, is written down as unknown', async function (t) {
+  const stuck = async (ipc) => {
+    ipc.describe({ id: 'stuck', version: '1.0.0', commands: [{ name: 'wait' }] })
+    ipc.onCommand((name, { ms }) => new Promise((resolve) => setTimeout(resolve, ms)))
+  }
+  const heard = []
+  const { mcp, admin, key } = await room(t, {
+    app: stuck,
+    runTimeout: 300,
+    admin: { onHappened: (e) => heard.push(e) }
+  })
+  admin.command(key, 'wait', { ms: 900 })
+  await until(() => heard.length === 1)
+  t.alike(heard[0].payload, { ok: null }, 'too long')
+  t.ok(
+    await until(() => admin.logLines.some((l) => l.includes('ok=true'))),
+    'a late answer arrives'
+  )
+  t.is(heard.length, 1, 'but is not written down twice')
+
+  mcp.runTimeout = 60000
+  admin.command(key, 'wait', { ms: 5000 })
+  await until(() => mcp.logLines.some((l) => l.includes('wait #2')))
+  for (const conn of mcp.swarm.connections) {
+    if (b4a.toString(conn.remotePublicKey, 'hex') === key) conn.destroy()
+  }
+  await until(() => heard.length === 2)
+  t.alike(heard[1].payload, { ok: null }, 'cut off')
+})
+
+test('a payload too long to keep is left out, and says so', async function (t) {
+  const long = async (ipc) => {
+    ipc.describe({ id: 'long', version: '1.0.0', commands: [{ name: 'go' }], events: [] })
+    ipc.onCommand(() => ipc.emit('said', 'x'.repeat(5000)))
+  }
+  const heard = []
+  const { admin, key } = await room(t, { app: long, admin: { onHappened: (e) => heard.push(e) } })
+  admin.command(key, 'go', {})
+  await until(() => heard.length === 2)
+  t.is(heard[0].payload, null)
+  t.ok(heard[0].cut)
+})
+
+test('a client from before mcp/messages still gets events the old way', async function (t) {
+  const { mcp, bootstrap, admin, key } = await room(t, {})
+  const heard = []
+  const keyPair = loadOrCreateKeyPair(path.join(path.dirname(admin.dir), 'old'))
+  const swarm = new Hyperswarm({ keyPair, bootstrap })
+  t.teardown(() => swarm.destroy())
+  swarm.on('connection', async (socket) => {
+    socket.on('error', () => {})
+    const ch = channels.createFleetChannels(socket, { onEvent: (e) => heard.push(e.name) })
+    ch.sendAttestation({ proof })
+  })
+  const proof = await attest.attest(wordsOf(admin), keyPair.publicKey)
+  swarm.join(b4a.from(mcp.pubkey, 'hex'), { server: false, client: true })
+  await until(() => mcp.operators.size === 2)
+
+  admin.command(key, 'bump', {})
+  await until(() => heard.length)
+  t.alike(heard, ['bumped'])
 })
