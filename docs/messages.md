@@ -20,7 +20,7 @@ Anything the MCP can't read costs you the connection.
 
 A Protomux message is known by its place in the channel, so add all of these, in this order. Fields are
 written one after the other with [compact-encoding](https://github.com/holepunchto/compact-encoding);
-`key` is `fixed32`. Those marked JSON are strings holding JSON.
+`key` is `fixed32`, and `ts` is in seconds by the subsystem's own clock. Those marked JSON are strings holding JSON.
 
 | #   | Message          | From     | Fields                                                                                                     |
 | --- | ---------------- | -------- | ---------------------------------------------------------------------------------------------------------- |
