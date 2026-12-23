@@ -1,7 +1,7 @@
 {
   "name": "master-control",
   "version": "0.2.0",
-  "description": "Operator console for a room of subsystems \u2014 watch them all, drive any of them, from manifests alone",
+  "description": "Operator console for a room of subsystems — watch them all, drive any of them, from manifests alone",
   "main": "lib/index.js",
   "bin": {
     "mcp": "index.js",

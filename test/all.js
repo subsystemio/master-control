@@ -892,7 +892,7 @@ test('what a subsystem says before its proof waits, and is not read if none come
   )
 })
 
-test('one that says a lot is heard only so often, and cut off mid-sentence', async function (t) {
+test('one that says a lot is heard only so often', async function (t) {
   const f = await fleet(t, { faults: true })
   await stranger(t, f, (mux) => {
     mux.createChannel({ protocol: 'subsystem/auth' }).open()
@@ -944,20 +944,84 @@ test('a roster that cannot be read makes no one admin either', async function (t
   const file = path.join(dir, 'roster.txt')
   fs.mkdirSync(file, { recursive: true }) // there, and not a file
   t.teardown(() => fs.rmSync(dir, { recursive: true }))
-  t.absent(new Roster(file).claim())
-  t.ok(new Roster(path.join(dir, 'none.txt')).claim(), 'where one that was never there does')
+  const key = 'a'.repeat(64)
+  const roster = new Roster(file)
+  t.absent(roster.claim(key, ''))
+  t.exception(() => roster.adopt(key, 'operator', ''), /cannot be read/)
+  t.absent(roster.has(key), 'and a change that was not written did not happen')
+  t.ok(new Roster(path.join(dir, 'none.txt')).claim(key, ''), 'one never there does')
 })
 
 test('what goes wrong with something heard late is no more than a fault', async function (t) {
   const faults = []
-  const throttle = new Throttle(1, (err) => faults.push(err.message))
-  throttle.take('state', () => {})
-  throttle.take('state', () => {
+  const onFault = (err) => faults.push(err.message)
+  const throttle = new Throttle({ messages: 1, size: 10, onFault })
+  throttle.take('state', 1, () => {})
+  throttle.take('state', 1, () => {
     throw new Error('odd')
   })
   await until(() => faults.length)
   t.alike(faults, ['odd'])
   throttle.destroy()
+})
+
+test('so many characters a second as well, and the last of a kind still comes', async function (t) {
+  const taken = []
+  const throttle = new Throttle({ messages: 50, size: 100, onFault: t.fail })
+  throttle.take(null, 60, () => taken.push('a'))
+  throttle.take(null, 60, () => taken.push('b'))
+  throttle.take('state', 60, () => taken.push('old'))
+  throttle.take('state', 90, () => taken.push('new'))
+  t.alike(taken, ['a'])
+  t.ok(await until(() => taken.length > 1))
+  t.alike(taken, ['a', 'new'])
+  throttle.destroy()
+})
+
+test('nor open channel after channel', async function (t) {
+  const f = await fleet(t, { faults: true })
+  await stranger(t, f, (mux) => {
+    mux.createChannel({ protocol: 'subsystem/auth' }).open()
+    for (let i = 0; i < 40; i++) mux.createChannel({ protocol: 'other' + i }).open()
+  })
+  t.ok(await until(() => f.mcp.logLines.some((l) => l.includes('too many channels'))))
+})
+
+test('nothing is read after what ended a connection', async function (t) {
+  const f = await fleet(t, { privateRoom: true })
+  await stranger(t, f, (mux) => {
+    const auth = mux.createChannel({ protocol: 'subsystem/auth' })
+    const proof = auth.addMessage({ encoding: protocol.capability })
+    auth.open()
+    setTimeout(() => {
+      mux.cork()
+      for (let i = 0; i < 20; i++) proof.send({ proof: b4a.alloc(32) })
+      mux.uncork()
+    }, 100)
+  })
+  const wrong = () => f.mcp.logLines.filter((l) => l.includes('wrong room secret')).length
+  t.ok(await until(() => wrong() > 0))
+  t.ok(wrong() < 5, 'said ' + wrong() + ' times') // once a connection, and it may have come back
+})
+
+test('whoever proves nothing in time is dropped', async function (t) {
+  const dropped = []
+  const strangers = new Strangers({ proveMs: 10, onDrop: (s, why) => dropped.push([s.n, why]) })
+  for (const n of [0, 1]) {
+    const socket = new EventEmitter()
+    Object.assign(socket, { n, destroy: () => socket.emit('close') })
+    strangers.add(socket, { most: () => 4096, proven: () => n === 1 })
+  }
+  await until(() => dropped.length)
+  t.alike(dropped, [[0, 'proved nothing']])
+})
+
+test('a change to the roster that cannot be written takes nobody down with it', async function (t) {
+  const f = await room(t, {})
+  fs.mkdirSync(path.join(f.mcp.dir, 'roster.txt.new')) // in the way of every write
+  f.admin.adopt(f.key, false)
+  t.ok(await until(() => f.mcp.logLines.some((l) => l.includes('roster.txt'))), 'it says so')
+  t.ok(f.admin.connected && f.admin.subsystems.get(f.key).adopted, 'and all is as it was')
 })
 
 test('strangers make room for each other, and never for anyone let in', async function (t) {
