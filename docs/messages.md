@@ -63,7 +63,9 @@ All of these go over `mcp/messages`. Ignore a `type`, a `kind` or a field you do
 ```
 
 `since` is the last `seq` you took, and `epoch` the numbering it was in. The first time, `""` and `0`.
-A message of yours over 1024 characters is ignored.
+A message of yours over 1024 characters is ignored. On any channel, you may send
+4096 bytes at once until your attestation is accepted, and a megabyte until you are let in. More than that
+costs you the connection, unread.
 
 **`followed`**, the answer:
 

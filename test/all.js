@@ -804,6 +804,47 @@ test('a stranger that opens a channel twice does not take the mcp down', async f
   t.ok(await until(() => op.admin), 'it still serves')
 })
 
+test('a stranger may not send much, and is not read when it does', async function (t) {
+  const f = await fleet(t, { faults: true, privateRoom: true })
+  const tooMuch = () => f.mcp.logLines.filter((l) => l.includes('too much at once')).length
+  const send = (protocol, size) => {
+    const encoding = { preencode: (s, b) => (s.end += b.length), encode, decode() {} }
+    return stranger(t, f, (mux) => {
+      const channel = mux.createChannel({ protocol })
+      const type = channel.addMessage({ encoding })
+      channel.open()
+      type.send(b4a.alloc(size))
+    })
+  }
+  await send('mcp/fleet', 5000)
+  t.ok(await until(() => tooMuch() > 0), 'as an operator')
+  const before = tooMuch()
+  await send('subsystem/auth', 5000)
+  t.ok(await until(() => tooMuch() > before), 'as a subsystem')
+})
+
+test('someone waiting to be let in may send more, and anyone let in what they like', async function (t) {
+  const f = await room(t, { faults: true })
+  const long = 'x'.repeat(2 * 1024 * 1024)
+  const tooMuch = () => f.mcp.logLines.some((l) => l.includes('too much at once'))
+
+  f.admin.command(f.key, 'nothing', { long })
+  f.admin.command(f.key, 'bump', {})
+  t.ok(await until(() => f.admin.subsystems.get(f.key).state.n === 1))
+  t.absent(tooMuch(), 'let in')
+
+  const guest = await f.addOperator()
+  await until(() => guest.role === 'pending')
+  // The client won't ask while it waits, so say it for it.
+  const ask = (args) =>
+    guest.channels.sendInvoke({ id: 1, key: b4a.from(f.key, 'hex'), name: 'nothing', args })
+  ask(JSON.stringify('x'.repeat(100000)))
+  t.ok(await until(() => f.mcp.logLines.some((l) => l.includes('refused nothing'))), 'more')
+  t.absent(tooMuch())
+  ask(JSON.stringify(long))
+  t.ok(await until(tooMuch), 'but not that much')
+})
+
 test('an odd follow starts over, and one far too long is not read', async function (t) {
   const { mcp, admin, key } = await room(t, {})
   admin.command(key, 'bump', {})
