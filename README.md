@@ -109,8 +109,8 @@ user      3f10ba22…  bob (evenings)
 subsystem 9be0b0f9…  front desk
 ```
 
-- The **first** operator identity to connect to an empty roster becomes admin, so there is always a
-  way in.
+- The **first** operator identity ever to connect becomes admin, so there is always a way in. Only once:
+  if `roster.txt` is lost later, nobody is let in by themselves. Add yours with `mcp trust`.
 - Anyone else arrives as **pending**: they are told so, and nothing about the room, until an admin
   lets them in.
 - An approved identity is a **user** or an **admin**. Both run commands. Only an admin decides who

@@ -1,7 +1,7 @@
 {
   "name": "master-control",
   "version": "0.2.0",
-  "description": "Operator console for a room of subsystems — watch them all, drive any of them, from manifests alone",
+  "description": "Operator console for a room of subsystems \u2014 watch them all, drive any of them, from manifests alone",
   "main": "lib/index.js",
   "bin": {
     "mcp": "index.js",
@@ -42,8 +42,10 @@
     "protomux": "^3.11.0"
   },
   "devDependencies": {
+    "bare-events": "^2.10.3",
     "brittle": "^4.1.0",
     "hyperdht": "^6.32.0",
+    "hyperswarm-capability": "^1.1.1",
     "prettier": "^3.6.2",
     "prettier-config-holepunch": "^2.0.0"
   }
