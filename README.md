@@ -128,6 +128,9 @@ mcp revoke <identity>            # locks out all of them at once
 mcp trust <key> --subsystem      # a device key, for a prop
 ```
 
+Until you let them in, props and people share 48 places. With more than that waiting, they take turns, and
+adopting one frees its place.
+
 The roster is re-read on every connection, so an edit — by CLI or by hand — takes effect on the next
 one. No restart.
 

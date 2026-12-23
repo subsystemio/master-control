@@ -26,6 +26,7 @@ const { Client } = require('../lib/client.js')
 const { LocalController } = require('../lib/local.js')
 const { Roster } = require('../lib/roster.js')
 const { Strangers } = require('../lib/strangers.js')
+const { Throttle } = require('../lib/throttle.js')
 
 // Real peers on a local DHT — no mocks, and no waiting on the public network.
 async function fleet(t, { privateRoom = false, attested = true, runTimeout, faults = false } = {}) {
@@ -906,6 +907,57 @@ test('one that says a lot is heard only so often, and cut off mid-sentence', asy
   await until(() => f.mcp.logLines.some((l) => l.includes('event "spam"')))
   const heard = f.mcp.logLines.filter((l) => l.includes('event "spam"')).length
   t.ok(heard > 0 && heard <= 150, 'heard ' + heard)
+})
+
+test('nor may it have us hold one channel open after another', async function (t) {
+  const f = await fleet(t, { faults: true, privateRoom: true })
+  await stranger(t, f, (mux) => {
+    mux.createChannel({ protocol: 'subsystem/auth' }).open()
+    for (let i = 0; i < 3; i++) {
+      mux.createChannel({ protocol: 'subsystem/events', unique: false }).open()
+    }
+  })
+  t.ok(await until(() => f.mcp.logLines.some((l) => l.includes('subsystem/events twice'))))
+})
+
+test('however much one says, its last state and description are heard', async function (t) {
+  const f = await fleet(t)
+  const app = (ipc) => {
+    ipc.describe({ id: 'busy', version: '1', commands: [] })
+    for (let n = 1; n <= 80; n++) ipc.reportState({ n })
+  }
+  const admin = await f.addOperator()
+  await until(() => admin.admin)
+  let ipc = null
+  await f.addSubsystem((i) => (ipc = i))
+  const rec = await until(() => [...admin.subsystems.values()].find((s) => s.online))
+  app(ipc)
+  t.ok(await until(() => rec.state && rec.state.n === 80), 'the state')
+  for (let n = 1; n <= 80; n++) ipc.reportState({ n: -n })
+  ipc.describe({ id: 'renamed', version: '2', commands: [] })
+  t.ok(await until(() => admin.subsystems.get(rec.key).appId === 'renamed'), 'the description')
+  t.ok(await until(() => admin.subsystems.get(rec.key).state.n === -80))
+})
+
+test('a roster that cannot be read makes no one admin either', async function (t) {
+  const dir = path.join(os.tmpdir(), 'unreadable-' + Date.now())
+  const file = path.join(dir, 'roster.txt')
+  fs.mkdirSync(file, { recursive: true }) // there, and not a file
+  t.teardown(() => fs.rmSync(dir, { recursive: true }))
+  t.absent(new Roster(file).claim())
+  t.ok(new Roster(path.join(dir, 'none.txt')).claim(), 'where one that was never there does')
+})
+
+test('what goes wrong with something heard late is no more than a fault', async function (t) {
+  const faults = []
+  const throttle = new Throttle(1, (err) => faults.push(err.message))
+  throttle.take('state', () => {})
+  throttle.take('state', () => {
+    throw new Error('odd')
+  })
+  await until(() => faults.length)
+  t.alike(faults, ['odd'])
+  throttle.destroy()
 })
 
 test('strangers make room for each other, and never for anyone let in', async function (t) {
